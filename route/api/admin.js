@@ -14,6 +14,7 @@ import {  getWalletDashboard,
   requestWithdrawal, } from "../../controllers/admin/wallet.js";
 import {getTeachers, getStudents, getTeacherStudents } from  "../../controllers/admin/index.js";
 import { authorize, protect  } from "../../middleware/auth.js";
+import deviceRoutes from './deviceRoutes.js'
 import {
   createExamMedia,
   createOrUpdateExamAnswer,
@@ -85,6 +86,7 @@ const handleExamImportImagesUpload = (req, res, next) => {
 };
 
 
+router.use('/push', deviceRoutes)
 router.use(protect);
 // router.use(authorize("superadmin"));
 

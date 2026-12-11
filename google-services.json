@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "987226239042",
+    "project_id": "examtips-ec49e",
+    "storage_bucket": "examtips-ec49e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:987226239042:android:3d79c0fffa9b11625bbddb",
+        "android_client_info": {
+          "package_name": "com.virex.cbt.debug"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBZiACJ0Vz8y8TttRUBdVd2_sQjCUXkP00"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

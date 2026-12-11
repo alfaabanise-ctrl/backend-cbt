@@ -33,6 +33,7 @@ import softwareAnalyticsRoutes from "./route/softwareAnalytics.routes.js";
 import cbtRoute from "./route/api/cbt.js";
 import examsRoute from "./route/api/exams.js";
 
+  // or use the same prefix your other routes use
 import appReleaseRoutes from "./route/api/appRelease.js";
 import {
   requestTimer,
@@ -163,6 +164,7 @@ app.use("/payments", paymentRoute);
 app.use("/token", softwareToken);
 app.use("/profile", profileRoutes);
 app.use("/admin", adminDashboardRoutes);
+
 app.use("/teacher", teacherRoutes);
 app.use("/wallet", walletRoutes);
 app.use("/api/software", softwareRoutes);
