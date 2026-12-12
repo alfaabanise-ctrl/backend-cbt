@@ -3,16 +3,12 @@ import { initializeApp, cert, getApps } from 'firebase-admin/app'
 import { getMessaging } from 'firebase-admin/messaging'
 import Device from '../model/Device.js'   // adjust if your models folder is elsewhere
 
-let serviceAccount
-if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-  // Render environment variable with the whole JSON
-  serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
-  serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n')
-} else {
-  // Local file or Render Secret File
-  const keyPath = process.env.FIREBASE_KEY_PATH || './config/firebase-service-account.json'
-  serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'))
-}
+const rawServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT;
+
+console.log("Firebase variable exists:", Boolean(rawServiceAccount));
+console.log("First characters:", JSON.stringify(rawServiceAccount?.slice(0, 30)));
+
+const serviceAccount = JSON.parse(rawServiceAccount);
 
 if (!getApps().length) {
   initializeApp({ credential: cert(serviceAccount) })

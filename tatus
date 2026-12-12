@@ -1,0 +1,23 @@
+[33m0abb230[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;32mbackup-before-secret-cleanup[m[33m)[m update
+ config/firebase-service-account.json |  13 [31m--[m
+ controllers/contentController.js     | 123 [32m++++++++++++++++++[m
+ controllers/deviceController.js      |  73 [32m++++++++++[m[31m-[m
+ mathematices.json                    |   0
+ model/Property.js                    | 234 [32m+++++++++++++++++++++++++++++++++++[m
+ model/news.js                        |  85 [32m+++++++++++++[m
+ route/api/content.js                 |   9 [32m++[m
+ server.js                            |   3 [32m+[m[31m-[m
+ service/content.js                   |  63 [32m++++++++++[m
+ 9 files changed, 583 insertions(+), 20 deletions(-)
+[33mfd651a1[m update
+ config/firebase-service-account.json |   13 [32m+[m
+ controllers/deviceController.js      |   49 [32m++[m
+ google-services.json                 |   29 [32m+[m
+ model/Device.js                      |    9 [32m+[m
+ package-lock.json                    | 1125 [32m+++++++++++++++++++++++++++++++++[m[31m-[m
+ package.json                         |    1 [32m+[m
+ route/api/admin.js                   |    2 [32m+[m
+ route/api/deviceRoutes.js            |   12 [32m+[m
+ server.js                            |    2 [32m+[m
+ service/firebase.js                  |   48 [32m++[m
+ 10 files changed, 1274 insertions(+), 16 deletions(-)
