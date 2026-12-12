@@ -44,24 +44,19 @@ export async function getContentBySlug(req, res) {
 
     if (only !== 'news') {
       const property = await Propert.findOne({ slug })
-        .populate('userId', 'firstName lastName avatar whatsapp_no social_media')
+        
         .lean()
 
       if (property) {
         const uid = String(req.user?.id || '')
-        const isOwner = !!uid && String(property.userId?._id) === uid
-        const isAdmin = req.user?.roles === 'Admin'
-        const isPublic = property.status === 'approved' && !property.suspended?.isSuspended
-
-        if (!isPublic && !isOwner && !isAdmin) {
-          return res.status(404).json({ success: false, message: 'Content not found' })
-        }
+      
+    
 
         return res.json({
           success: true,
           type: 'property',
           data: propertyToItem(property),
-          isOwner
+         
         })
       }
     }
@@ -77,43 +72,28 @@ export async function getContentFeed(req, res) {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1)
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20))
-    const type = req.query.type
     const search = req.query.search?.trim()
-    const take = page * limit
 
-    const propFilter = { ...PUBLIC_PROPERTY }
-    if (search) propFilter.$text = { $search: search }
-
-    const wantNews = type !== 'property'
-    const wantProps = type !== 'news'
-
-    const qs = new URLSearchParams({ page: '1', limit: String(take) })
+    const qs = new URLSearchParams({ page: String(page), limit: String(limit) })
     if (search) qs.set('search', search)
 
-    const [newsBody, propList, propTotal] = await Promise.all([
-      wantNews ? newsGet(`/news?${qs}`) : null,
-      wantProps
-        ? Propert.find(propFilter)
-            .select('title slug pricing location purpose media createdAt')
-            .sort({ createdAt: -1, _id: -1 }).limit(take).lean()
-        : [],
-      wantProps ? Propert.countDocuments(propFilter) : 0
-    ])
+    const newsBody = await newsGet(`/news?${qs}`)
 
-    const newsList = newsBody?.data || []
-    const newsTotal = newsBody?.pagination?.total || 0
+    if (!newsBody) {
+      return res.status(502).json({ success: false, message: 'News service is unavailable' })
+    }
 
-    const merged = [...newsList.map(newsToCard), ...propList.map(propertyToCard)]
-      .sort((a, b) => new Date(b.date) - new Date(a.date))
+    const p = newsBody.pagination || {}
 
-    const total = newsTotal + propTotal
     res.json({
       success: true,
-      data: merged.slice((page - 1) * limit, page * limit),
+      data: (newsBody.data || []).map(newsToCard),
       pagination: {
-        total, page, limit,
-        totalPages: Math.ceil(total / limit),
-        hasNextPage: page * limit < total,
+        total: p.total ?? 0,
+        page,
+        limit,
+        totalPages: p.totalPages ?? 1,
+        hasNextPage: !!p.hasNextPage,
         hasPrevPage: page > 1
       }
     })
