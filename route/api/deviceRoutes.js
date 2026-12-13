@@ -1,12 +1,14 @@
 import express from 'express'
-import { registerDevice, broadcastPush, pushToUser } from '../../controllers/deviceController.js'
-// import your existing middleware, e.g.:
-// import { requireAuth, requireAdmin } from '../middleware/auth.js'
+import {  listAdminNotifications, getNotificationClicks, deleteNotification,
+  myNotifications, markNotificationRead } from '../../controllers/deviceController.js'
 
+import { authorize, protect  } from "../../middleware/auth.js";
 const router = express.Router()
 
-router.post('/devices', /* requireAuth, */ registerDevice)
-router.post('/broadcast', /* requireAuth, requireAdmin, */ broadcastPush)
-router.post('/user', /* requireAuth, requireAdmin, */ pushToUser)
 
+router.get('/admin/push/history' , listAdminNotifications)
+router.get('/admin/push/:id/clicks', getNotificationClicks)
+router.delete('/admin/push/:id', deleteNotification)
+router.get('/notifications', protect, myNotifications)
+router.post('/notifications/:id/read', protect, markNotificationRead)
 export default router
