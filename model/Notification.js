@@ -6,6 +6,7 @@ const notificationSchema = new mongoose.Schema(
     title: { type: String, required: true, trim: true },
     body: { type: String, required: true, trim: true },
     path: { type: String },                                   // page to open on tap
+    image: { type: String },                                  // optional banner image (https URL)
     type: { type: String, enum: ['news', 'property'], default: 'news' },
     audience: { type: String, enum: ['all', 'user'], default: 'all' },
     targetUserId: { type: String, index: true }               // only for audience "user"

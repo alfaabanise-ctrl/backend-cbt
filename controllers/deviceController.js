@@ -9,20 +9,29 @@ const SITE_HOSTS = ['examtips.abanise.com', 'www.examtips.abanise.com']
 const TYPES = ['news', 'property']
 const cleanType = (t) => (TYPES.includes(t) ? t : 'news')
 
-// Accepts "/post/my-slug", "/news?tab=latest" or "https://examtips.abanise.com/post/my-slug".
-// Returns a safe in-app path, or undefined if the input is empty or invalid.
+// Accepts "/post/my-slug", "/news?tab=latest", your own site link, or any external https link.
+// Returns an in-app path, a full https URL (external), or undefined if empty or invalid.
 function safePath(input) {
   if (typeof input !== 'string') return undefined
   let p = input.trim()
   if (!p) return undefined
 
   if (/^https?:\/\//i.test(p)) {
+    let u
     try {
-      const u = new URL(p)
-      if (!SITE_HOSTS.includes(u.hostname)) return undefined
-      p = u.pathname + u.search + u.hash
+      u = new URL(p)
     } catch {
       return undefined
+    }
+
+    if (SITE_HOSTS.includes(u.hostname)) {
+      // Your own website: convert to an in-app path
+      p = u.pathname + u.search + u.hash
+    } else {
+      // External link, e.g. https://www.news.abanise.com/jamb-cbt-registration-centres
+      // Kept as a full link and opened in the phone's browser. https only.
+      if (u.protocol !== 'https:' || u.username || u.password) return undefined
+      return u.href.length <= 2048 ? u.href : undefined
     }
   }
 
@@ -32,9 +41,24 @@ function safePath(input) {
   return p
 }
 
+// Optional banner image: must be a full https URL. Returns the clean URL or undefined.
+function safeImage(input) {
+  if (typeof input !== 'string') return undefined
+  const v = input.trim()
+  if (!v) return undefined
+  try {
+    const u = new URL(v)
+    if (u.protocol !== 'https:' || u.username || u.password) return undefined
+    return u.href.length <= 2048 ? u.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // FCM data values must be strings. "nid" lets the app report which notification was tapped.
 const pushData = (page, record) => ({
   ...(page ? { url: page } : {}),
+  ...(record.image ? { image: record.image } : {}),
   nid: String(record._id)
 })
 
@@ -68,12 +92,17 @@ export async function registerDevice(req, res) {
 export async function broadcastPush(req, res) {
   let record
   try {
-    const { title, body, path, type } = req.body
+    const { title, body, path, type, image } = req.body
     if (!title || !body) return res.status(400).json({ message: 'title and body required' })
 
     const page = safePath(path)
     if (path && !page) {
-      return res.status(400).json({ message: 'Invalid path. Use /page/slug or a link on your website.' })
+      return res.status(400).json({ message: 'Invalid path. Use /page/slug or a full https:// link.' })
+    }
+
+    const img = safeImage(image)
+    if (image && !img) {
+      return res.status(400).json({ message: 'Invalid image. Use a full https:// image link.' })
     }
 
     // Save first so the push can carry the notification id
@@ -81,6 +110,7 @@ export async function broadcastPush(req, res) {
       title,
       body,
       path: page,
+      image: img,
       type: cleanType(type),
       audience: 'all'
     })
@@ -98,14 +128,19 @@ export async function broadcastPush(req, res) {
 export async function pushToUser(req, res) {
   let record
   try {
-    const { userId, title, body, path, type } = req.body
+    const { userId, title, body, path, type, image } = req.body
     if (!userId || !title || !body) {
       return res.status(400).json({ message: 'userId, title and body required' })
     }
 
     const page = safePath(path)
     if (path && !page) {
-      return res.status(400).json({ message: 'Invalid path. Use /page/slug or a link on your website.' })
+      return res.status(400).json({ message: 'Invalid path. Use /page/slug or a full https:// link.' })
+    }
+
+    const img = safeImage(image)
+    if (image && !img) {
+      return res.status(400).json({ message: 'Invalid image. Use a full https:// image link.' })
     }
 
     const devices = await Device.find({ userId: String(userId) })
@@ -115,6 +150,7 @@ export async function pushToUser(req, res) {
       title,
       body,
       path: page,
+      image: img,
       type: cleanType(type),
       audience: 'user',
       targetUserId: String(userId)
@@ -140,16 +176,18 @@ export async function pushToUser(req, res) {
 // Automatic push when you publish anything. Also saved to the history.
 // Usage: notifyContent(`/post/${post.slug}`, post.title)
 //        notifyContent(`/news/${article.slug}`, article.title, 'Tap to read the full story', 'news')
-export async function notifyContent(path, title, body = 'Tap to read more', type = 'news') {
+export async function notifyContent(path, title, body = 'Tap to read more', type = 'news', image) {
   let record
   try {
     const page = safePath(path)
     if (!page) return
+    const img = safeImage(image)
 
     record = await Notification.create({
       title,
       body,
       path: page,
+      image: img,
       type: cleanType(type),
       audience: 'all'
     })
@@ -252,6 +290,7 @@ export async function myNotifications(req, res) {
         title: i.title,
         body: i.body,
         path: i.path || '',
+        image: i.image || '',
         type: i.type,
         createdAt: i.createdAt,
         read: readSet.has(String(i._id))
