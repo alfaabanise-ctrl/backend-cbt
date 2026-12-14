@@ -1,152 +1,291 @@
+
 import mongoose from 'mongoose'
 import Device from '../model/Device.js'
 import Notification from '../model/Notification.js'
 import NotificationView from '../model/NotificationView.js'
 import { sendToToken, sendToTopic } from '../service/firebase.js'
 
-// Your website hosts. A full link on these hosts is converted to an in-app path.
-const SITE_HOSTS = ['examtips.abanise.com', 'www.examtips.abanise.com']
+// Your website hosts
+const SITE_HOSTS = [
+  'examtips.abanise.com',
+  'www.examtips.abanise.com'
+]
 
 const TYPES = ['news', 'property']
-const cleanType = (t) => (TYPES.includes(t) ? t : 'news')
 
-// Accepts "/post/my-slug", "/news?tab=latest", your own site link, or any external https link.
-// Returns an in-app path, a full https URL (external), or undefined if empty or invalid.
+const cleanType = (type) =>
+  TYPES.includes(type) ? type : 'news'
+
+// Validate device ID
+const cleanDeviceId = (value) => {
+  const id = String(value || '').trim()
+  return /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : ''
+}
+
+// Validate notification path
 function safePath(input) {
   if (typeof input !== 'string') return undefined
-  let p = input.trim()
-  if (!p) return undefined
 
-  if (/^https?:\/\//i.test(p)) {
-    let u
+  let path = input.trim()
+  if (!path) return undefined
+
+  if (/^https?:\/\//i.test(path)) {
+    let url
+
     try {
-      u = new URL(p)
+      url = new URL(path)
     } catch {
       return undefined
     }
 
-    if (SITE_HOSTS.includes(u.hostname)) {
-      // Your own website: convert to an in-app path
-      p = u.pathname + u.search + u.hash
+    if (SITE_HOSTS.includes(url.hostname)) {
+      path = url.pathname + url.search + url.hash
     } else {
-      // External link: kept as a full link and opened in the phone's browser. https only.
-      if (u.protocol !== 'https:' || u.username || u.password) return undefined
-      return u.href.length <= 2048 ? u.href : undefined
+      if (
+        url.protocol !== 'https:' ||
+        url.username ||
+        url.password
+      ) return undefined
+
+      return url.href.length <= 2048 ? url.href : undefined
     }
   }
 
-  if (!p.startsWith('/') || p.startsWith('//')) return undefined
-  if (p.includes('..') || p.includes('\\')) return undefined
-  if (!/^\/[a-zA-Z0-9\-._~\/?=&%#]*$/.test(p)) return undefined
-  return p
+  if (!path.startsWith('/') || path.startsWith('//')) {
+    return undefined
+  }
+
+  if (path.includes('..') || path.includes('\\')) {
+    return undefined
+  }
+
+  if (!/^\/[a-zA-Z0-9\-._~\/?=&%#]*$/.test(path)) {
+    return undefined
+  }
+
+  return path
 }
 
-// Optional banner image: must be a full https URL. Returns the clean URL or undefined.
+// Validate image URL
 function safeImage(input) {
   if (typeof input !== 'string') return undefined
-  const v = input.trim()
-  if (!v) return undefined
+
+  const value = input.trim()
+  if (!value) return undefined
+
   try {
-    const u = new URL(v)
-    if (u.protocol !== 'https:' || u.username || u.password) return undefined
-    return u.href.length <= 2048 ? u.href : undefined
+    const url = new URL(value)
+
+    if (
+      url.protocol !== 'https:' ||
+      url.username ||
+      url.password
+    ) return undefined
+
+    return url.href.length <= 2048 ? url.href : undefined
   } catch {
     return undefined
   }
 }
 
-// FCM data values must be strings. "nid" lets the app report which notification was tapped.
+// FCM notification data
 const pushData = (page, record) => ({
   ...(page ? { url: page } : {}),
   ...(record.image ? { image: record.image } : {}),
   nid: String(record._id)
 })
 
-const cleanDeviceId = (v) => {
-  const id = String(v || '').trim()
-  return /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : ''
-}
+/* -------------------------------------------------------
+   VIEWER
+------------------------------------------------------- */
 
-// The phone calling, and the user on it (if logged in)
+// User ID comes from your requireUserId middleware.
+// Device ID comes from the frontend header.
 function getViewer(req) {
   const deviceId = cleanDeviceId(
-    req.get('x-device-id') || req.body?.deviceId || req.query?.deviceId
+    req.get('x-device-id') ||
+    req.body?.deviceId ||
+    req.query?.deviceId
   )
+
   const userId = String(req.user?.id || '')
+
   return { deviceId, userId }
 }
 
-// Which notifications this phone is allowed to see
+// Validate that login middleware has populated req.user
+function validateViewer(viewer) {
+  if (!viewer.userId || !mongoose.isValidObjectId(viewer.userId)) {
+    return false
+  }
+
+  return Boolean(viewer.deviceId)
+}
+
+// Notifications visible to this device and account
 function visibleTo({ deviceId, userId }) {
-  const targets = [`device:${deviceId}`, ...(userId ? [userId] : [])]
-  return [{ audience: 'all' }, { audience: 'user', targetUserId: { $in: targets } }]
-}
+  const targets = [
+    `device:${deviceId}`,
+    userId
+  ]
 
-// Registers a phone on its first request, then keeps its details current
-function ensureDevice(req, { deviceId, userId }) {
-  const platform = String(req.get('x-platform') || '').slice(0, 20)
-  const appVersion = String(req.get('x-app-version') || '').slice(0, 30)
-
-  return Device.updateOne(
-    { deviceId },
+  return [
+    { audience: 'all' },
     {
-      $set: {
-        userId,
-        updatedAt: new Date(),
-        ...(platform ? { platform } : {}),
-        ...(appVersion ? { appVersion } : {})
-      }
-    },
-    { upsert: true }
-  ).catch((err) => console.error('Device save failed:', err.message))
+      audience: 'user',
+      targetUserId: { $in: targets }
+    }
+  ]
 }
 
-/* ------------------------------------------------------------------ */
-/* Device registration                                                 */
-/* ------------------------------------------------------------------ */
+/* -------------------------------------------------------
+   DEVICE REGISTRATION / UPDATE
+------------------------------------------------------- */
 
-// The app calls this on start, after login and after logout
+// Save or update a device.
+// FCM token is optional because it may not be available yet.
+async function ensureDevice(req, { deviceId, userId }, token) {
+  const platform = String(
+    req.get('x-platform') || ''
+  ).slice(0, 20)
+
+  const appVersion = String(
+    req.get('x-app-version') || ''
+  ).slice(0, 30)
+
+  const update = {
+    $set: {
+      userId,
+      updatedAt: new Date(),
+      ...(platform ? { platform } : {}),
+      ...(appVersion ? { appVersion } : {}),
+      ...(token ? { token } : {})
+    },
+    $setOnInsert: {
+      deviceId
+    }
+  }
+
+  // If a Firebase token is already associated with another device,
+  // move it to this device.
+  if (token) {
+    await Device.deleteMany({
+      token,
+      deviceId: { $ne: deviceId }
+    })
+  }
+
+  return Device.findOneAndUpdate(
+    { deviceId },
+    update,
+    {
+      upsert: true,
+      new: true,
+      runValidators: true,
+      setDefaultsOnInsert: true
+    }
+  )
+}
+
+/* -------------------------------------------------------
+   REGISTER DEVICE
+------------------------------------------------------- */
+
+// Called when the app starts, when the user logs in,
+// and when an FCM token becomes available.
 export async function registerDevice(req, res) {
   try {
-    const { token } = req.body || {}
-    const { deviceId, userId } = getViewer(req)
-    if (typeof token !== 'string' || !token) {
-      return res.status(400).json({ message: 'token is required' })
-    }
-    if (!deviceId) return res.status(400).json({ message: 'deviceId is required' })
+    const viewer = getViewer(req)
 
-    // The same token must not stay on another record
-    await Device.deleteMany({ token, deviceId: { $ne: deviceId } })
-    await Device.findOneAndUpdate(
-      { deviceId },
-      { deviceId, token, userId, updatedAt: new Date() },
-      { upsert: true, new: true }
+    if (!viewer.deviceId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid deviceId is required.'
+      })
+    }
+
+    if (!validateViewer(viewer)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please log in again.'
+      })
+    }
+
+    const { token } = req.body || {}
+
+    if (
+      token !== undefined &&
+      (typeof token !== 'string' || !token.trim())
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid FCM token.'
+      })
+    }
+
+    const device = await ensureDevice(
+      req,
+      viewer,
+      token?.trim()
     )
-    res.json({ ok: true })
-  } catch (err) {
-    res.status(500).json({ message: err.message })
+
+    return res.status(200).json({
+      success: true,
+      message: token
+        ? 'Device and push token registered successfully.'
+        : 'Device registered successfully.',
+      data: {
+        deviceId: device.deviceId,
+        userId: device.userId,
+        platform: device.platform,
+        appVersion: device.appVersion,
+        pushEnabled: Boolean(device.token)
+      }
+    })
+
+  } catch (error) {
+    console.error('Register device error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not register device.'
+    })
   }
 }
 
-/* ------------------------------------------------------------------ */
-/* Sending (every send is saved)                                       */
-/* ------------------------------------------------------------------ */
+/* -------------------------------------------------------
+   SEND NOTIFICATION TO EVERYONE
+------------------------------------------------------- */
 
-// Admin: send to everyone
 export async function broadcastPush(req, res) {
   let record
+
   try {
     const { title, body, path, type, image } = req.body
-    if (!title || !body) return res.status(400).json({ message: 'title and body required' })
+
+    if (!title || !body) {
+      return res.status(400).json({
+        success: false,
+        message: 'Title and body are required.'
+      })
+    }
 
     const page = safePath(path)
+
     if (path && !page) {
-      return res.status(400).json({ message: 'Invalid path. Use /page/slug or a full https:// link.' })
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid notification path.'
+      })
     }
 
     const img = safeImage(image)
+
     if (image && !img) {
-      return res.status(400).json({ message: 'Invalid image. Use a full https:// image link.' })
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid image URL.'
+      })
     }
 
     record = await Notification.create({
@@ -158,40 +297,112 @@ export async function broadcastPush(req, res) {
       audience: 'all'
     })
 
-    await sendToTopic('all', title, body, pushData(page, record))
-    res.json({ ok: true, id: record._id, opens: page || null })
-  } catch (err) {
-    if (record) await record.deleteOne().catch(() => {})
-    res.status(500).json({ message: err.message })
+    await sendToTopic(
+      'all',
+      title,
+      body,
+      pushData(page, record)
+    )
+
+    return res.json({
+      success: true,
+      id: record._id,
+      opens: page || null
+    })
+
+  } catch (error) {
+    console.error('Broadcast error:', error)
+
+    if (record) {
+      await record.deleteOne().catch(() => {})
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    })
   }
 }
 
-// Admin: send to one phone (deviceId) or to all phones of one user (userId)
+/* -------------------------------------------------------
+   SEND NOTIFICATION TO A USER OR DEVICE
+------------------------------------------------------- */
+
 export async function pushToUser(req, res) {
   let record
+
   try {
-    const { userId, title, body, path, type, image } = req.body
+    const {
+      userId,
+      title,
+      body,
+      path,
+      type,
+      image
+    } = req.body
+
     const deviceId = cleanDeviceId(req.body.deviceId)
+
     if ((!userId && !deviceId) || !title || !body) {
-      return res.status(400).json({ message: 'deviceId or userId, title and body required' })
+      return res.status(400).json({
+        success: false,
+        message: 'Device ID or user ID, title and body are required.'
+      })
+    }
+
+    if (userId && !mongoose.isValidObjectId(userId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid user ID.'
+      })
+    }
+
+    if (req.body.deviceId && !deviceId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid device ID.'
+      })
     }
 
     const page = safePath(path)
+
     if (path && !page) {
-      return res.status(400).json({ message: 'Invalid path. Use /page/slug or a full https:// link.' })
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid notification path.'
+      })
     }
 
     const img = safeImage(image)
+
     if (image && !img) {
-      return res.status(400).json({ message: 'Invalid image. Use a full https:// image link.' })
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid image URL.'
+      })
     }
 
-    // Only phones that have a push token can receive a push
+    // Find devices that have registered an FCM token.
     const devices = await Device.find({
-      ...(deviceId ? { deviceId } : { userId: String(userId) }),
-      token: { $exists: true }
+      ...(deviceId
+        ? { deviceId }
+        : { userId: String(userId) }),
+      token: {
+        $exists: true,
+        $nin: ['', null]
+      }
     })
-    if (!devices.length) return res.status(404).json({ message: 'No device found' })
+
+    if (!devices.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'No registered push devices found.'
+      })
+    }
+
+    const target = deviceId
+      ? `device:${deviceId}`
+      : String(userId)
 
     record = await Notification.create({
       title,
@@ -200,32 +411,75 @@ export async function pushToUser(req, res) {
       image: img,
       type: cleanType(type),
       audience: 'user',
-      targetUserId: deviceId ? `device:${deviceId}` : String(userId)
+      targetUserId: target
     })
 
     let sent = 0
-    for (const d of devices) {
-      if (await sendToToken(d.token, title, body, pushData(page, record))) sent++
+    let failed = 0
+
+    for (const device of devices) {
+      try {
+        if (
+          await sendToToken(
+            device.token,
+            title,
+            body,
+            pushData(page, record)
+          )
+        ) {
+          sent++
+        } else {
+          failed++
+        }
+      } catch (error) {
+        failed++
+        console.error('Push delivery failed:', error.message)
+      }
     }
 
-    if (sent === 0) {
-      await record.deleteOne()
-      return res.status(502).json({ message: 'Push could not be delivered to any device' })
+    // Keep the notification record even if a push fails.
+    // The user can still receive it when loading notifications.
+    return res.json({
+      success: true,
+      id: record._id,
+      sent,
+      failed,
+      totalDevices: devices.length,
+      opens: page || null
+    })
+
+  } catch (error) {
+    console.error('Push to user error:', error)
+
+    if (record) {
+      await record.deleteOne().catch(() => {})
     }
 
-    res.json({ ok: true, id: record._id, sent, opens: page || null })
-  } catch (err) {
-    if (record) await record.deleteOne().catch(() => {})
-    res.status(500).json({ message: err.message })
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    })
   }
 }
 
-// Automatic push when you publish anything. Also saved to the history.
-export async function notifyContent(path, title, body = 'Tap to read more', type = 'news', image) {
+/* -------------------------------------------------------
+   AUTOMATIC CONTENT NOTIFICATIONS
+------------------------------------------------------- */
+
+export async function notifyContent(
+  path,
+  title,
+  body = 'Tap to read more',
+  type = 'news',
+  image
+) {
   let record
+
   try {
     const page = safePath(path)
-    if (!page) return
+
+    if (!page || !title) return
+
     const img = safeImage(image)
 
     record = await Notification.create({
@@ -237,108 +491,219 @@ export async function notifyContent(path, title, body = 'Tap to read more', type
       audience: 'all'
     })
 
-    await sendToTopic('all', title, body, pushData(page, record))
-  } catch (err) {
-    if (record) await record.deleteOne().catch(() => {})
-    console.error('Push failed:', err.code || err.message)
+    await sendToTopic(
+      'all',
+      title,
+      body,
+      pushData(page, record)
+    )
+
+  } catch (error) {
+    if (record) {
+      await record.deleteOne().catch(() => {})
+    }
+
+    console.error(
+      'Automatic push failed:',
+      error.code || error.message
+    )
   }
 }
 
-// Kept so existing calls still work
 export function notifyNewArticle(article) {
-  return notifyContent(`/news/${article.slug}`, article.title, 'Tap to read the full story', 'news')
+  return notifyContent(
+    `/news/${article.slug}`,
+    article.title,
+    'Tap to read the full story',
+    'news'
+  )
 }
 
-/* ------------------------------------------------------------------ */
-/* Admin: history, who viewed and clicked, delete                      */
-/* ------------------------------------------------------------------ */
+/* -------------------------------------------------------
+   ADMIN: NOTIFICATION HISTORY
+------------------------------------------------------- */
 
-// Newest first, with the number of phones that viewed and clicked each one
 export async function listAdminNotifications(req, res) {
   try {
-    const items = await Notification.find().sort({ createdAt: -1 }).limit(100).lean()
+    const items = await Notification.find()
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean()
 
     const counts = await NotificationView.aggregate([
-      { $match: { notificationId: { $in: items.map((i) => i._id) } } },
+      {
+        $match: {
+          notificationId: {
+            $in: items.map(item => item._id)
+          }
+        }
+      },
       {
         $group: {
           _id: '$notificationId',
           views: { $sum: 1 },
-          clicks: { $sum: { $cond: [{ $ifNull: ['$clickedAt', false] }, 1, 0] } }
+          clicks: {
+            $sum: {
+              $cond: [
+                { $ifNull: ['$clickedAt', false] },
+                1,
+                0
+              ]
+            }
+          }
         }
       }
     ])
-    const byId = new Map(counts.map((c) => [String(c._id), c]))
 
-    res.json(
-      items.map((i) => ({
-        ...i,
-        views: byId.get(String(i._id))?.views || 0,
-        clicks: byId.get(String(i._id))?.clicks || 0
-      }))
+    const byId = new Map(
+      counts.map(count => [
+        String(count._id),
+        count
+      ])
     )
-  } catch (err) {
-    res.status(500).json({ message: err.message })
+
+    return res.json({
+      success: true,
+      data: items.map(item => ({
+        ...item,
+        views: byId.get(String(item._id))?.views || 0,
+        clicks: byId.get(String(item._id))?.clicks || 0
+      }))
+    })
+
+  } catch (error) {
+    console.error('Notification history error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    })
   }
 }
 
-// Which phones viewed or clicked one notification
+/* -------------------------------------------------------
+   ADMIN: NOTIFICATION VIEWS AND CLICKS
+------------------------------------------------------- */
+
 export async function getNotificationClicks(req, res) {
   try {
     const { id } = req.params
-    if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: 'Invalid id' })
 
-    const [views, clicks, rows] = await Promise.all([
-      NotificationView.countDocuments({ notificationId: id }),
-      NotificationView.countDocuments({ notificationId: id, clickedAt: { $ne: null } }),
-      NotificationView.find({ notificationId: id }).sort({ viewedAt: -1 }).limit(500).lean()
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid notification ID.'
+      })
+    }
+
+    const [
+      views,
+      clicks,
+      rows
+    ] = await Promise.all([
+      NotificationView.countDocuments({
+        notificationId: id
+      }),
+
+      NotificationView.countDocuments({
+        notificationId: id,
+        clickedAt: { $ne: null }
+      }),
+
+      NotificationView.find({
+        notificationId: id
+      })
+        .sort({ viewedAt: -1 })
+        .limit(500)
+        .lean()
     ])
 
-    res.json({
+    return res.json({
+      success: true,
       views,
       total: clicks,
-      devices: rows.map((r) => ({
-        deviceId: r.deviceId,
-        userId: r.userId || null,
-        viewedAt: r.viewedAt,
-        clickedAt: r.clickedAt || null
+      devices: rows.map(row => ({
+        deviceId: row.deviceId,
+        userId: row.userId || null,
+        viewedAt: row.viewedAt,
+        clickedAt: row.clickedAt || null
       }))
     })
-  } catch (err) {
-    res.status(500).json({ message: err.message })
+
+  } catch (error) {
+    console.error('Notification clicks error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    })
   }
 }
 
-// Delete a notification and its view records
+/* -------------------------------------------------------
+   ADMIN: DELETE NOTIFICATION
+------------------------------------------------------- */
+
 export async function deleteNotification(req, res) {
   try {
     const { id } = req.params
-    if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: 'Invalid id' })
 
-    const doc = await Notification.findByIdAndDelete(id)
-    if (!doc) return res.status(404).json({ message: 'Notification not found' })
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid notification ID.'
+      })
+    }
 
-    await NotificationView.deleteMany({ notificationId: id })
-    res.json({ ok: true })
-  } catch (err) {
-    res.status(500).json({ message: err.message })
+    const notification = await Notification.findByIdAndDelete(id)
+
+    if (!notification) {
+      return res.status(404).json({
+        success: false,
+        message: 'Notification not found.'
+      })
+    }
+
+    await NotificationView.deleteMany({
+      notificationId: id
+    })
+
+    return res.json({
+      success: true,
+      message: 'Notification deleted successfully.'
+    })
+
+  } catch (error) {
+    console.error('Delete notification error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    })
   }
 }
 
-/* ------------------------------------------------------------------ */
-/* App: list (counts a view) and click                                 */
-/* ------------------------------------------------------------------ */
+/* -------------------------------------------------------
+   SAVE NOTIFICATION VIEWS
+------------------------------------------------------- */
 
-// Save that this phone has seen these notifications
-function saveViews(ids, { deviceId, userId }) {
-  if (!ids.length) return Promise.resolve()
+async function saveViews(ids, { deviceId, userId }) {
+  if (!ids.length) return
+
   return NotificationView.bulkWrite(
-    ids.map((notificationId) => ({
+    ids.map(notificationId => ({
       updateOne: {
-        filter: { notificationId, deviceId },
+        filter: {
+          notificationId,
+          deviceId
+        },
         update: {
-          $setOnInsert: { viewedAt: new Date() },
-          ...(userId ? { $set: { userId } } : {})
+          $setOnInsert: {
+            viewedAt: new Date()
+          },
+          $set: {
+            userId
+          }
         },
         upsert: true
       }
@@ -347,19 +712,36 @@ function saveViews(ids, { deviceId, userId }) {
   )
 }
 
+/* -------------------------------------------------------
+   APP: LOAD NOTIFICATIONS
+------------------------------------------------------- */
+
 export async function myNotifications(req, res) {
   try {
     const viewer = getViewer(req)
-    if (!viewer.deviceId) return res.status(400).json({ message: 'deviceId is required' })
 
+    if (!validateViewer(viewer)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please log in and provide a valid device ID.'
+      })
+    }
+
+    // Register or update the device automatically.
+    // FCM token is not required here.
     await ensureDevice(req, viewer)
 
-    const items = await Notification.find({ $or: visibleTo(viewer) })
+    // Find notifications for this device and its account.
+    const items = await Notification.find({
+      $or: visibleTo(viewer)
+    })
       .sort({ createdAt: -1 })
       .limit(50)
       .lean()
-    const ids = items.map((i) => i._id)
 
+    const ids = items.map(item => item._id)
+
+    // Get notifications already clicked by this device.
     const clicked = await NotificationView.find({
       deviceId: viewer.deviceId,
       notificationId: { $in: ids },
@@ -367,50 +749,108 @@ export async function myNotifications(req, res) {
     })
       .select('notificationId')
       .lean()
-    const readSet = new Set(clicked.map((r) => String(r.notificationId)))
 
-    // A failed view count must not break the list
-    await saveViews(ids, viewer).catch((err) => console.error('View save failed:', err.message))
-
-    res.json(
-      items.map((i) => ({
-        id: String(i._id),
-        title: i.title,
-        body: i.body,
-        path: i.path || '',
-        image: i.image || '',
-        type: i.type,
-        createdAt: i.createdAt,
-        read: readSet.has(String(i._id))
-      }))
+    const readSet = new Set(
+      clicked.map(row => String(row.notificationId))
     )
-  } catch (err) {
-    res.status(500).json({ message: err.message })
+
+    // Record views without breaking notification loading.
+    await saveViews(ids, viewer).catch(error => {
+      console.error('Save notification views failed:', error.message)
+    })
+
+    return res.json({
+      success: true,
+      data: items.map(item => ({
+        id: String(item._id),
+        title: item.title,
+        body: item.body,
+        path: item.path || '',
+        image: item.image || '',
+        type: item.type,
+        createdAt: item.createdAt,
+        read: readSet.has(String(item._id))
+      }))
+    })
+
+  } catch (error) {
+    console.error('Load notifications error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not load notifications.'
+    })
   }
 }
 
-// Called when the phone taps a notification (in the tray or in the app list)
+/* -------------------------------------------------------
+   APP: MARK NOTIFICATION AS READ
+------------------------------------------------------- */
+
 export async function markNotificationRead(req, res) {
   try {
     const viewer = getViewer(req)
-    if (!viewer.deviceId) return res.status(400).json({ message: 'deviceId is required' })
+
+    if (!validateViewer(viewer)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please log in and provide a valid device ID.'
+      })
+    }
 
     const { id } = req.params
-    if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: 'Invalid id' })
 
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid notification ID.'
+      })
+    }
+
+    // Keep the device linked to the current account.
     await ensureDevice(req, viewer)
 
-    const exists = await Notification.exists({ _id: id, $or: visibleTo(viewer) })
-    if (!exists) return res.status(404).json({ message: 'Notification not found' })
+    // Check whether this notification is visible to the user.
+    const exists = await Notification.exists({
+      _id: id,
+      $or: visibleTo(viewer)
+    })
+
+    if (!exists) {
+      return res.status(404).json({
+        success: false,
+        message: 'Notification not found.'
+      })
+    }
 
     await saveViews([id], viewer)
-    // Keep the first click time
+
+    // Record the first click time.
     await NotificationView.updateOne(
-      { notificationId: id, deviceId: viewer.deviceId, clickedAt: null },
-      { $set: { clickedAt: new Date() } }
+      {
+        notificationId: id,
+        deviceId: viewer.deviceId,
+        clickedAt: null
+      },
+      {
+        $set: {
+          clickedAt: new Date(),
+          userId: viewer.userId
+        }
+      }
     )
-    res.json({ ok: true })
-  } catch (err) {
-    res.status(500).json({ message: err.message })
+
+    return res.json({
+      success: true,
+      message: 'Notification marked as read.'
+    })
+
+  } catch (error) {
+    console.error('Mark notification read error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not mark notification as read.'
+    })
   }
 }

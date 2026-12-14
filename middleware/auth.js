@@ -439,3 +439,45 @@ export const check2FA = async (req, res, next) => {
 //   }
 //   next();
 // });
+
+
+
+
+
+
+export const optionalAuth = async (req, res, next) => {
+  try {
+    const userId = req.headers.userid
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please log in first.'
+      })
+    }
+
+    const user = await Usercbt.findById(userId).select('_id')
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'User not found. Please log in again.'
+      })
+    }
+
+    req.user = {
+      id: user._id.toString()
+    }
+
+    next()
+
+  } catch (error) {
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid user ID.'
+    })
+  }
+}
+
+
+
