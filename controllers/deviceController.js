@@ -144,6 +144,7 @@ function visibleTo({ deviceId, userId }) {
 
 // Save or update a device.
 // FCM token is optional because it may not be available yet.
+
 async function ensureDevice(req, { deviceId, userId }, token) {
   const platform = String(
     req.get('x-platform') || ''
@@ -153,21 +154,7 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     req.get('x-app-version') || ''
   ).slice(0, 30)
 
-  const update = {
-    $set: {
-      userId,
-      updatedAt: new Date(),
-      ...(platform ? { platform } : {}),
-      ...(appVersion ? { appVersion } : {}),
-      ...(token ? { token } : {})
-    },
-    $setOnInsert: {
-      deviceId
-    }
-  }
-
-  // If a Firebase token is already associated with another device,
-  // move it to this device.
+  // Move an FCM token if it belongs to another device.
   if (token) {
     await Device.deleteMany({
       token,
@@ -175,9 +162,22 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     })
   }
 
+  const updateData = {
+    userId,
+    updatedAt: new Date(),
+    ...(platform ? { platform } : {}),
+    ...(appVersion ? { appVersion } : {}),
+    ...(token ? { token } : {})
+  }
+
+  // Update the existing device if found.
+  // Create a new record only if this deviceId does not exist.
   return Device.findOneAndUpdate(
     { deviceId },
-    update,
+    {
+      $set: updateData,
+      $setOnInsert: { deviceId }
+    },
     {
       upsert: true,
       new: true,
@@ -186,6 +186,7 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     }
   )
 }
+
 
 /* -------------------------------------------------------
    REGISTER DEVICE
