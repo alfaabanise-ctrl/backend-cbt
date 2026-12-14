@@ -110,6 +110,7 @@ const corsOptions = {
     "Content-Type",
     "Authorization",
     "Accept",
+    "Userid",
     'X-Device-Id', 'X-Platform', 'X-App-Version',
     "X-Requested-With",
     "X-Device-ID",
