@@ -450,10 +450,7 @@ export const optionalAuth = async (req, res, next) => {
     const userId = req.headers.userid
 
     if (!userId) {
-      return res.status(401).json({
-        success: false,
-        message: 'Please log in first.'
-      })
+      return next()
     }
 
     const user = await Usercbt.findById(userId).select('_id')

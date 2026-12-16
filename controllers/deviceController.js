@@ -1,9 +1,10 @@
-
 import mongoose from 'mongoose'
 import Device from '../model/Device.js'
 import Notification from '../model/Notification.js'
 import NotificationView from '../model/NotificationView.js'
+import Usercbt from '../model/Users.js' // <-- adjust path/name to your User model
 import { sendToToken, sendToTopic } from '../service/firebase.js'
+import { log } from 'console'
 
 // Your website hosts
 const SITE_HOSTS = [
@@ -20,6 +21,18 @@ const cleanType = (type) =>
 const cleanDeviceId = (value) => {
   const id = String(value || '').trim()
   return /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : ''
+}
+
+// Build a readable name from whatever fields the User model has
+const displayName = (user) => {
+  if (!user) return null
+
+  const full =
+    user.fullName ||
+    user.name ||
+    [user.firstName, user.lastName].filter(Boolean).join(' ')
+
+  return (full || user.username || '').trim() || null
 }
 
 // Validate notification path
@@ -154,6 +167,13 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     req.get('x-app-version') || ''
   ).slice(0, 30)
 
+  // Exact phone model, e.g. "Samsung SM-S918B" or "iPhone 14 Pro".
+  // The app must send this in an `x-device-model` header, and the
+  // Device schema needs a `deviceModel: String` field.
+  const deviceModel = String(
+    req.get('x-device-model') || ''
+  ).slice(0, 60)
+ 
   // Move an FCM token if it belongs to another device.
   if (token) {
     await Device.deleteMany({
@@ -167,6 +187,7 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     updatedAt: new Date(),
     ...(platform ? { platform } : {}),
     ...(appVersion ? { appVersion } : {}),
+    ...(deviceModel ? { deviceModel } : {}),
     ...(token ? { token } : {})
   }
 
@@ -186,7 +207,6 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     }
   )
 }
-
 
 /* -------------------------------------------------------
    REGISTER DEVICE
@@ -213,7 +233,7 @@ export async function registerDevice(req, res) {
     }
 
     const { token } = req.body || {}
-
+   
     if (
       token !== undefined &&
       (typeof token !== 'string' || !token.trim())
@@ -239,6 +259,7 @@ export async function registerDevice(req, res) {
         deviceId: device.deviceId,
         userId: device.userId,
         platform: device.platform,
+        deviceModel: device.deviceModel,
         appVersion: device.appVersion,
         pushEnabled: Boolean(device.token)
       }
@@ -307,6 +328,7 @@ export async function broadcastPush(req, res) {
 
     return res.json({
       success: true,
+      message: 'Notification sent to everyone.',
       id: record._id,
       opens: page || null
     })
@@ -442,6 +464,7 @@ export async function pushToUser(req, res) {
     // The user can still receive it when loading notifications.
     return res.json({
       success: true,
+      message: `Notification sent to ${sent} of ${devices.length} device(s).`,
       id: record._id,
       sent,
       failed,
@@ -583,7 +606,7 @@ export async function listAdminNotifications(req, res) {
 }
 
 /* -------------------------------------------------------
-   ADMIN: NOTIFICATION VIEWS AND CLICKS
+   ADMIN: NOTIFICATION VIEWS AND CLICKS (WITH USER + DEVICE)
 ------------------------------------------------------- */
 
 export async function getNotificationClicks(req, res) {
@@ -597,38 +620,95 @@ export async function getNotificationClicks(req, res) {
       })
     }
 
-    const [
-      views,
-      clicks,
-      rows
-    ] = await Promise.all([
-      NotificationView.countDocuments({
-        notificationId: id
-      }),
+    const notification = await Notification.findById(id).lean()
+
+    if (!notification) {
+      return res.status(404).json({
+        success: false,
+        message: 'Notification not found.'
+      })
+    }
+
+    const [views, clicks, rows] = await Promise.all([
+      NotificationView.countDocuments({ notificationId: id }),
 
       NotificationView.countDocuments({
         notificationId: id,
         clickedAt: { $ne: null }
       }),
 
-      NotificationView.find({
-        notificationId: id
-      })
-        .sort({ viewedAt: -1 })
+      NotificationView.find({ notificationId: id })
+        .sort({ clickedAt: -1, viewedAt: -1 })
         .limit(500)
         .lean()
     ])
+
+    // Collect the ids we need to look up.
+    const deviceIds = [
+      ...new Set(rows.map(row => row.deviceId).filter(Boolean))
+    ]
+
+    const userIds = [
+      ...new Set(
+        rows
+          .map(row => (row.userId ? String(row.userId) : ''))
+          .filter(value => mongoose.isValidObjectId(value))
+      )
+    ]
+
+    // Look up accounts and devices in parallel.
+    const [users, devices] = await Promise.all([
+      userIds.length
+        ? Usercbt.find({ _id: { $in: userIds } })
+            .select(
+              'name fullName firstName lastName username email phone'
+            )
+            .lean()
+        : [],
+
+      deviceIds.length
+        ? Device.find({ deviceId: { $in: deviceIds } })
+            .select('deviceId platform appVersion deviceModel updatedAt')
+            .lean()
+        : []
+    ])
+
+    const userById = new Map(users.map(u => [String(u._id), u]))
+    const deviceById = new Map(devices.map(d => [d.deviceId, d]))
+
+    const interactions = rows.map(row => {
+      const user = userById.get(String(row.userId || ''))
+      const device = deviceById.get(row.deviceId)
+
+      return {
+        deviceId: row.deviceId,
+        userId: row.userId ? String(row.userId) : null,
+        name: displayName(user),
+        email: user?.email || null,
+        phone: user?.phone || null,
+        platform: device?.platform || null,
+        deviceModel: device?.deviceModel || null,
+        appVersion: device?.appVersion || null,
+        viewedAt: row.viewedAt || null,
+        clickedAt: row.clickedAt || null,
+        clicked: Boolean(row.clickedAt)
+      }
+    })
 
     return res.json({
       success: true,
       views,
       total: clicks,
-      devices: rows.map(row => ({
-        deviceId: row.deviceId,
-        userId: row.userId || null,
-        viewedAt: row.viewedAt,
-        clickedAt: row.clickedAt || null
-      }))
+      notification: {
+        _id: notification._id,
+        title: notification.title,
+        body: notification.body,
+        type: notification.type,
+        audience: notification.audience,
+        path: notification.path || null,
+        createdAt: notification.createdAt
+      },
+      interactions
     })
 
   } catch (error) {
@@ -720,14 +800,16 @@ async function saveViews(ids, { deviceId, userId }) {
 export async function myNotifications(req, res) {
   try {
     const viewer = getViewer(req)
-
+    console.log(viewer)
     if (!validateViewer(viewer)) {
       return res.status(401).json({
         success: false,
         message: 'Please log in and provide a valid device ID.'
       })
     }
-
+    const deviceId = await Device.findOne({ deviceId: viewer.deviceId })
+    console.log(deviceId);
+    
     // Register or update the device automatically.
     // FCM token is not required here.
     await ensureDevice(req, viewer)
@@ -759,7 +841,7 @@ export async function myNotifications(req, res) {
     await saveViews(ids, viewer).catch(error => {
       console.error('Save notification views failed:', error.message)
     })
-
+ console.log()
     return res.json({
       success: true,
       data: items.map(item => ({

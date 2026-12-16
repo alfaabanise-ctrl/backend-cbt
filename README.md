@@ -50,6 +50,20 @@ Answer-review endpoints are intentionally not exposed yet: this backend does
 not currently have an exam submission or attempt model to verify that a student
 has submitted before revealing answers.
 
+## Browser and PWA push notifications
+
+The CBT client requests notification permission and registers its FCM token
+through `POST /api/device/devices/register`. Registration supports guests as
+well as logged-in users. The backend sends broadcasts directly to the saved
+device tokens in FCM multicast batches of up to 500, so delivery does not rely
+on topic subscriptions. Invalid or expired tokens are removed while device
+records are retained.
+
+Push delivery requires the CBT app's Firebase web configuration and VAPID key
+to match the Firebase project used by the backend service account. Browser push
+also requires a secure origin (HTTPS, or localhost during development) and
+notification permission granted for the site.
+
 ## Generate question explanations
 
 Run `node explaination.js` from this directory to:

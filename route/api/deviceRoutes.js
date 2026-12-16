@@ -10,11 +10,11 @@ const router = express.Router()
 // Guests pass through. Anyone sending a login token is checked by protect.
 
 // Admin only
-router.get('/admin/push/history', protect, authorize('admin'), listAdminNotifications)
-router.post('/admin/push/broadcast', protect, authorize('admin'), broadcastPush)
-router.post('/admin/push/user', protect, authorize('admin'), pushToUser)
-router.get('/admin/push/:id/clicks', protect, authorize('admin'), getNotificationClicks)
-router.delete('/admin/push/:id', protect, authorize('admin'), deleteNotification)
+router.get('/admin/push/history', protect, authorize( "superadmin"), listAdminNotifications)
+router.post('/admin/push/broadcast', protect, authorize('superadmin'), broadcastPush)
+router.post('/admin/push/user', protect, authorize('superadmin'), pushToUser)
+router.get('/admin/push/:id/clicks', protect, authorize('superadmin'), getNotificationClicks)
+router.delete('/admin/push/:id', protect, authorize('superadmin'), deleteNotification)
 
 // App: guests and logged-in users
 router.post('/devices/register',  optionalAuth, registerDevice)
