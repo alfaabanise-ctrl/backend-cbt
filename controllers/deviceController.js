@@ -4,7 +4,7 @@ import Notification from '../model/Notification.js'
 import NotificationView from '../model/NotificationView.js'
 import Usercbt from '../model/Users.js' // <-- adjust path/name to your User model
 import { sendToToken, sendToTopic } from '../service/firebase.js'
-
+import { sendWebPush, sendWebToAll } from '../service/webpush.js'
 // Your website hosts
 const SITE_HOSTS = [
   'examtips.abanise.com',
@@ -158,7 +158,7 @@ function visibleTo({ deviceId, userId }) {
 
 // Save or update a device.
 // FCM token is optional because it may not be available yet.
-async function ensureDevice(req, { deviceId, userId }, token) {
+async function ensureDevice(req, { deviceId, userId }, token, subscription) {
   const platform = String(
     req.get('x-platform') || ''
   ).slice(0, 20)
@@ -190,20 +190,27 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     ...(token ? { token } : {})
   }
 
+  if (subscription) {
+    await Device.updateMany(
+      { 'subscription.endpoint': subscription.endpoint, deviceId: { $ne: deviceId } },
+      { $unset: { subscription: 1 } }
+    )
+    updateData.subscription = subscription
+  }
+
   const save = () =>
     Device.findOneAndUpdate(
       { deviceId },
       {
         $set: updateData,
-        $setOnInsert: { deviceId }
+        $setOnInsert: { deviceId },
+        ...(token ? { $unset: { subscription: 1 } } : {}),
+        ...(subscription ? { $unset: { token: 1 } } : {})
       },
-      {
-        upsert: true,
-        new: true,
-        runValidators: true,
-        setDefaultsOnInsert: true
-      }
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
     )
+
+  
 
   try {
     return await save()
@@ -235,23 +242,17 @@ export async function registerDevice(req, res) {
       })
     }
 
-    const { token } = req.body || {}
+    const { token, subscription } = req.body || {}
 
-    if (
-      token !== undefined &&
-      (typeof token !== 'string' || !token.trim())
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid FCM token.'
-      })
+    if (subscription !== undefined && !(
+      subscription?.endpoint?.startsWith('https://') &&
+      subscription?.keys?.p256dh &&
+      subscription?.keys?.auth
+    )) {
+      return res.status(400).json({ success: false, message: 'Invalid subscription.' })
     }
 
-    const device = await ensureDevice(
-      req,
-      viewer,
-      token?.trim()
-    )
+       const device = await ensureDevice(req, viewer, token?.trim(), subscription)
 
     return res.status(200).json({
       success: true,
@@ -264,7 +265,7 @@ export async function registerDevice(req, res) {
         platform: device.platform,
         deviceModel: device.deviceModel,
         appVersion: device.appVersion,
-        pushEnabled: Boolean(device.token)
+        pushEnabled: Boolean(device.token || device.subscription?.endpoint)
       }
     })
 
@@ -345,7 +346,6 @@ export async function listDevices(req, res) {
 
     if (platform) filter.platform = platform
 
-    // Not opened for N days (or never recorded)
     if (inactiveDays > 0) {
       const cutoff = new Date(Date.now() - inactiveDays * 86400000)
       filter.$and = [
@@ -353,7 +353,6 @@ export async function listDevices(req, res) {
       ]
     }
 
-    // Search by device id, model, or the user's name / email / phone
     if (search) {
       const rx = new RegExp(escapeRegex(search), 'i')
 
@@ -386,19 +385,22 @@ export async function listDevices(req, res) {
           .sort({ lastOpenedAt: -1, updatedAt: -1 })
           .skip((page - 1) * limit)
           .limit(limit)
-          .select('deviceId userId platform appVersion deviceModel lastOpenedAt openCount updatedAt token')
+          .select('deviceId userId platform appVersion deviceModel lastOpenedAt openCount updatedAt token subscription')
           .lean(),
 
         Device.estimatedDocumentCount(),
         Device.countDocuments({ lastOpenedAt: { $gte: day } }),
         Device.countDocuments({ lastOpenedAt: { $gte: week } }),
-        Device.countDocuments({ token: { $exists: true, $nin: ['', null] } })
+        Device.countDocuments({
+          $or: [
+            { token: { $exists: true, $nin: ['', null] } },
+            { 'subscription.endpoint': { $exists: true } }
+          ]
+        })
       ])
 
     const userIds = [
-      ...new Set(
-        devices.map(d => d.userId).filter(id => mongoose.isValidObjectId(id))
-      )
+      ...new Set(devices.map(d => d.userId).filter(id => mongoose.isValidObjectId(id)))
     ]
 
     const users = userIds.length
@@ -426,7 +428,7 @@ export async function listDevices(req, res) {
           lastOpenedAt: d.lastOpenedAt || null,
           lastSeenAt: d.updatedAt || null,
           openCount: d.openCount || 0,
-          pushEnabled: Boolean(d.token) // never send the token itself
+          pushEnabled: Boolean(d.token || d.subscription?.endpoint)
         }
       }),
       pagination: {
@@ -437,14 +439,10 @@ export async function listDevices(req, res) {
       },
       stats: { totalDevices, active24h, active7d, withPush }
     })
-
   } catch (error) {
     console.error('List devices error:', error)
 
-    return res.status(500).json({
-      success: false,
-      message: 'Could not load devices.'
-    })
+    return res.status(500).json({ success: false, message: 'Could not load devices.' })
   }
 }
 
@@ -459,28 +457,17 @@ export async function broadcastPush(req, res) {
     const { title, body, path, type, image } = req.body
 
     if (!title || !body) {
-      return res.status(400).json({
-        success: false,
-        message: 'Title and body are required.'
-      })
+      return res.status(400).json({ success: false, message: 'Title and body are required.' })
     }
 
     const page = safePath(path)
-
     if (path && !page) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid notification path.'
-      })
+      return res.status(400).json({ success: false, message: 'Invalid notification path.' })
     }
 
     const img = safeImage(image)
-
     if (image && !img) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid image URL.'
-      })
+      return res.status(400).json({ success: false, message: 'Invalid image URL.' })
     }
 
     record = await Notification.create({
@@ -492,20 +479,30 @@ export async function broadcastPush(req, res) {
       audience: 'all'
     })
 
-    await sendToTopic(
-      'all',
-      title,
-      body,
-      pushData(page, record)
-    )
+    const data = pushData(page, record)
+
+    // Android (Firebase) and website (web push). One failing does not stop the other.
+    const [app, web] = await Promise.allSettled([
+      sendToTopic('all', title, body, data),
+      sendWebToAll(title, body, data)
+    ])
+
+    if (app.status === 'rejected') console.error('Firebase failed:', app.reason?.message)
+    if (web.status === 'rejected') console.error('Web push failed:', web.reason?.message)
+    else console.log('Web push result:', web.value)
+
+    if (app.status === 'rejected' && web.status === 'rejected') {
+      throw new Error('Both push services failed.')
+    }
 
     return res.json({
       success: true,
-      message: 'Notification sent to everyone.',
+      message: web.status === 'fulfilled'
+        ? `Sent. Web: ${web.value.sent} of ${web.value.total} device(s).`
+        : 'Sent to the app only. Web push failed.',
       id: record._id,
       opens: page || null
     })
-
   } catch (error) {
     console.error('Broadcast error:', error)
 
@@ -513,10 +510,7 @@ export async function broadcastPush(req, res) {
       await record.deleteOne().catch(() => {})
     }
 
-    return res.status(500).json({
-      success: false,
-      message: 'Could not send the notification.'
-    })
+    return res.status(500).json({ success: false, message: 'Could not send the notification.' })
   }
 }
 
@@ -579,14 +573,12 @@ export async function pushToUser(req, res) {
     }
 
     // Find devices that have registered an FCM token.
-    const devices = await Device.find({
-      ...(deviceId
-        ? { deviceId }
-        : { userId: String(userId) }),
-      token: {
-        $exists: true,
-        $nin: ['', null]
-      }
+       const devices = await Device.find({
+      ...(deviceId ? { deviceId } : { userId: String(userId) }),
+      $or: [
+        { token: { $exists: true, $nin: ['', null] } },
+        { 'subscription.endpoint': { $exists: true } }
+      ]
     })
 
     if (!devices.length) {
@@ -613,20 +605,14 @@ export async function pushToUser(req, res) {
     let sent = 0
     let failed = 0
 
-    for (const device of devices) {
+       for (const device of devices) {
       try {
-        if (
-          await sendToToken(
-            device.token,
-            title,
-            body,
-            pushData(page, record)
-          )
-        ) {
-          sent++
-        } else {
-          failed++
-        }
+        const ok = device.token
+          ? await sendToToken(device.token, title, body, pushData(page, record))
+          : await sendWebPush(device, title, body, pushData(page, record))
+
+        if (ok) sent++
+        else failed++
       } catch (error) {
         failed++
         console.error('Push delivery failed:', error.message)
@@ -662,7 +648,6 @@ export async function pushToUser(req, res) {
 /* -------------------------------------------------------
    AUTOMATIC CONTENT NOTIFICATIONS
 ------------------------------------------------------- */
-
 export async function notifyContent(
   path,
   title,
@@ -674,7 +659,6 @@ export async function notifyContent(
 
   try {
     const page = safePath(path)
-
     if (!page || !title) return
 
     const img = safeImage(image)
@@ -688,22 +672,25 @@ export async function notifyContent(
       audience: 'all'
     })
 
-    await sendToTopic(
-      'all',
-      title,
-      body,
-      pushData(page, record)
-    )
+    const data = pushData(page, record)
 
+    const [app, web] = await Promise.allSettled([
+      sendToTopic('all', title, body, data),
+      sendWebToAll(title, body, data)
+    ])
+
+    if (app.status === 'rejected') console.error('Firebase failed:', app.reason?.message)
+    if (web.status === 'rejected') console.error('Web push failed:', web.reason?.message)
+
+    if (app.status === 'rejected' && web.status === 'rejected') {
+      await record.deleteOne()
+    }
   } catch (error) {
     if (record) {
       await record.deleteOne().catch(() => {})
     }
 
-    console.error(
-      'Automatic push failed:',
-      error.code || error.message
-    )
+    console.error('Automatic push failed:', error.code || error.message)
   }
 }
 

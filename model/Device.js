@@ -1,9 +1,13 @@
 // ../model/Device.js
 import mongoose from 'mongoose'
-
+const subscriptionSchema = new mongoose.Schema({
+  endpoint: String,
+  keys: { p256dh: String, auth: String }
+}, { _id: false })
 // One record per phone. A user logged in on 10 phones has 10 records.
 const deviceSchema = new mongoose.Schema({
   deviceId: { type: String, trim: true },
+  subscription: { type: subscriptionSchema, default: undefined },
 
   // Push token may be added later.
   token: { type: String, default: undefined, trim: true },
