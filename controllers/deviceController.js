@@ -4,7 +4,6 @@ import Notification from '../model/Notification.js'
 import NotificationView from '../model/NotificationView.js'
 import Usercbt from '../model/Users.js' // <-- adjust path/name to your User model
 import { sendToToken, sendToTopic } from '../service/firebase.js'
-import { log } from 'console'
 
 // Your website hosts
 const SITE_HOSTS = [
@@ -34,6 +33,8 @@ const displayName = (user) => {
 
   return (full || user.username || '').trim() || null
 }
+
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // Validate notification path
 function safePath(input) {
@@ -157,7 +158,6 @@ function visibleTo({ deviceId, userId }) {
 
 // Save or update a device.
 // FCM token is optional because it may not be available yet.
-
 async function ensureDevice(req, { deviceId, userId }, token) {
   const platform = String(
     req.get('x-platform') || ''
@@ -168,12 +168,11 @@ async function ensureDevice(req, { deviceId, userId }, token) {
   ).slice(0, 30)
 
   // Exact phone model, e.g. "Samsung SM-S918B" or "iPhone 14 Pro".
-  // The app must send this in an `x-device-model` header, and the
-  // Device schema needs a `deviceModel: String` field.
+  // The app must send this in an `x-device-model` header.
   const deviceModel = String(
     req.get('x-device-model') || ''
   ).slice(0, 60)
- 
+
   // Move an FCM token if it belongs to another device.
   if (token) {
     await Device.deleteMany({
@@ -191,26 +190,30 @@ async function ensureDevice(req, { deviceId, userId }, token) {
     ...(token ? { token } : {})
   }
 
-  // Update the existing device if found.
-  // Create a new record only if this deviceId does not exist.
-  return Device.findOneAndUpdate(
-    { deviceId },
-    {
-      $set: updateData,
-      $setOnInsert: { deviceId }
-    },
-    {
-      upsert: true,
-      new: true,
-      runValidators: true,
-      setDefaultsOnInsert: true
-    }
-  )
-}
+  const save = () =>
+    Device.findOneAndUpdate(
+      { deviceId },
+      {
+        $set: updateData,
+        $setOnInsert: { deviceId }
+      },
+      {
+        upsert: true,
+        new: true,
+        runValidators: true,
+        setDefaultsOnInsert: true
+      }
+    )
 
-/* -------------------------------------------------------
-   REGISTER DEVICE
-------------------------------------------------------- */
+  try {
+    return await save()
+  } catch (error) {
+    // Two requests created the same new device at once.
+    // The record exists now, so the retry updates it.
+    if (error?.code === 11000) return save()
+    throw error
+  }
+}
 
 // Called when the app starts, when the user logs in,
 // and when an FCM token becomes available.
@@ -233,7 +236,7 @@ export async function registerDevice(req, res) {
     }
 
     const { token } = req.body || {}
-   
+
     if (
       token !== undefined &&
       (typeof token !== 'string' || !token.trim())
@@ -271,6 +274,176 @@ export async function registerDevice(req, res) {
     return res.status(500).json({
       success: false,
       message: 'Could not register device.'
+    })
+  }
+}
+
+/* -------------------------------------------------------
+   APP: RECORD THAT THE APP WAS OPENED
+------------------------------------------------------- */
+
+// Called when the app starts and when it returns from the background.
+// Opens within 60 seconds of each other count as one open.
+export async function appOpened(req, res) {
+  try {
+    const viewer = getViewer(req)
+
+    if (!validateViewer(viewer)) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please log in and provide a valid device ID.'
+      })
+    }
+
+    // Make sure the device exists and is linked to this user
+    await ensureDevice(req, viewer)
+
+    const cutoff = new Date(Date.now() - 60 * 1000)
+
+    const result = await Device.updateOne(
+      {
+        deviceId: viewer.deviceId,
+        $or: [
+          { lastOpenedAt: null },
+          { lastOpenedAt: { $lt: cutoff } }
+        ]
+      },
+      {
+        $set: { lastOpenedAt: new Date() },
+        $inc: { openCount: 1 }
+      }
+    )
+
+    return res.json({
+      success: true,
+      counted: result.modifiedCount > 0
+    })
+
+  } catch (error) {
+    console.error('App opened error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not record app open.'
+    })
+  }
+}
+
+/* -------------------------------------------------------
+   ADMIN: LIST DEVICES, USERS AND LAST OPEN
+------------------------------------------------------- */
+
+export async function listDevices(req, res) {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1)
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20))
+    const search = String(req.query.search || '').trim().slice(0, 80)
+    const platform = String(req.query.platform || '').trim().slice(0, 20)
+    const inactiveDays = parseInt(req.query.inactiveDays, 10) || 0
+
+    const filter = {}
+
+    if (platform) filter.platform = platform
+
+    // Not opened for N days (or never recorded)
+    if (inactiveDays > 0) {
+      const cutoff = new Date(Date.now() - inactiveDays * 86400000)
+      filter.$and = [
+        { $or: [{ lastOpenedAt: null }, { lastOpenedAt: { $lt: cutoff } }] }
+      ]
+    }
+
+    // Search by device id, model, or the user's name / email / phone
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), 'i')
+
+      const matchedUsers = await Usercbt.find({
+        $or: [
+          { name: rx }, { fullName: rx }, { firstName: rx },
+          { lastName: rx }, { username: rx }, { email: rx }, { phone: rx }
+        ]
+      })
+        .setOptions({ strictQuery: false })
+        .select('_id')
+        .limit(200)
+        .lean()
+
+      filter.$or = [
+        { deviceId: rx },
+        { deviceModel: rx },
+        { userId: { $in: matchedUsers.map(u => String(u._id)) } }
+      ]
+    }
+
+    const day = new Date(Date.now() - 86400000)
+    const week = new Date(Date.now() - 7 * 86400000)
+
+    const [total, devices, totalDevices, active24h, active7d, withPush] =
+      await Promise.all([
+        Device.countDocuments(filter),
+
+        Device.find(filter)
+          .sort({ lastOpenedAt: -1, updatedAt: -1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .select('deviceId userId platform appVersion deviceModel lastOpenedAt openCount updatedAt token')
+          .lean(),
+
+        Device.estimatedDocumentCount(),
+        Device.countDocuments({ lastOpenedAt: { $gte: day } }),
+        Device.countDocuments({ lastOpenedAt: { $gte: week } }),
+        Device.countDocuments({ token: { $exists: true, $nin: ['', null] } })
+      ])
+
+    const userIds = [
+      ...new Set(
+        devices.map(d => d.userId).filter(id => mongoose.isValidObjectId(id))
+      )
+    ]
+
+    const users = userIds.length
+      ? await Usercbt.find({ _id: { $in: userIds } })
+          .select('name fullName firstName lastName username email phone')
+          .lean()
+      : []
+
+    const userById = new Map(users.map(u => [String(u._id), u]))
+
+    return res.json({
+      success: true,
+      data: devices.map(d => {
+        const user = userById.get(d.userId)
+
+        return {
+          deviceId: d.deviceId,
+          userId: d.userId || null,
+          name: displayName(user),
+          email: user?.email || null,
+          phone: user?.phone || null,
+          platform: d.platform || null,
+          deviceModel: d.deviceModel || null,
+          appVersion: d.appVersion || null,
+          lastOpenedAt: d.lastOpenedAt || null,
+          lastSeenAt: d.updatedAt || null,
+          openCount: d.openCount || 0,
+          pushEnabled: Boolean(d.token) // never send the token itself
+        }
+      }),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      },
+      stats: { totalDevices, active24h, active7d, withPush }
+    })
+
+  } catch (error) {
+    console.error('List devices error:', error)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not load devices.'
     })
   }
 }
@@ -342,7 +515,7 @@ export async function broadcastPush(req, res) {
 
     return res.status(500).json({
       success: false,
-      message: error.message
+      message: 'Could not send the notification.'
     })
   }
 }
@@ -481,7 +654,7 @@ export async function pushToUser(req, res) {
 
     return res.status(500).json({
       success: false,
-      message: error.message
+      message: 'Could not send the notification.'
     })
   }
 }
@@ -600,7 +773,7 @@ export async function listAdminNotifications(req, res) {
 
     return res.status(500).json({
       success: false,
-      message: error.message
+      message: 'Could not load notification history.'
     })
   }
 }
@@ -716,7 +889,7 @@ export async function getNotificationClicks(req, res) {
 
     return res.status(500).json({
       success: false,
-      message: error.message
+      message: 'Could not load notification activity.'
     })
   }
 }
@@ -759,7 +932,7 @@ export async function deleteNotification(req, res) {
 
     return res.status(500).json({
       success: false,
-      message: error.message
+      message: 'Could not delete the notification.'
     })
   }
 }
@@ -800,16 +973,14 @@ async function saveViews(ids, { deviceId, userId }) {
 export async function myNotifications(req, res) {
   try {
     const viewer = getViewer(req)
-    console.log(viewer)
+
     if (!validateViewer(viewer)) {
       return res.status(401).json({
         success: false,
         message: 'Please log in and provide a valid device ID.'
       })
     }
-    const deviceId = await Device.findOne({ deviceId: viewer.deviceId })
-    console.log(deviceId);
-    
+
     // Register or update the device automatically.
     // FCM token is not required here.
     await ensureDevice(req, viewer)
@@ -841,7 +1012,7 @@ export async function myNotifications(req, res) {
     await saveViews(ids, viewer).catch(error => {
       console.error('Save notification views failed:', error.message)
     })
- console.log()
+
     return res.json({
       success: true,
       data: items.map(item => ({
