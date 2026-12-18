@@ -34,6 +34,7 @@ import cbtRoute from "./route/api/cbt.js";
 import examsRoute from "./route/api/exams.js";
 import contentRoutes from "./route/api/content.js"
 import deviceRoutes from "./route/api/deviceRoutes.js"
+import adsRoutes from "./route/api/ads.js"
   // or use the same prefix your other routes use
 import appReleaseRoutes from "./route/api/appRelease.js";
 import {
@@ -177,6 +178,7 @@ app.use("/api/analytics/software", softwareAnalyticsRoutes);
 app.use("/api/cbt", cbtRoute);
 app.use("/api/app", appReleaseRoutes);
 app.use("/api/content", contentRoutes);
+
 app.use("/api/device", deviceRoutes)// or use the same prefix your other routes use
 app.get(
   "/red(.html)?",
