@@ -14,7 +14,7 @@ import {
   getAdInteractions,
 } from "../../controllers/adController.js";
 import { authorize,  optionalAuth, protect } from '../../middleware/auth.js'
- import adsRoutes from "./ads.js"
+
 const router = express.Router()
 const app = express();
 // Guests pass through. Anyone sending a login token is checked by protect.

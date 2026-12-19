@@ -17,6 +17,7 @@ const isValidUrl = (value) => {
   }
 };
 
+// Same device id rule as the notification controller
 const cleanDeviceId = (value) => {
   const id = String(value || "").trim();
   return /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : "";
@@ -43,10 +44,85 @@ const toDateOrNull = (v) => {
 };
 
 /* -------------------------------------------------------
-   APP: LIST ACTIVE ADS
+   VIEWER (device id always, user id when logged in)
 ------------------------------------------------------- */
 
-export async function getActiveAds(_req, res) {
+// Device ID comes from the x-device-id header (or body / query).
+// User ID comes from the auth middleware. Use optionalAuth on the app routes,
+// so guests are still tracked by device, and logged-in users are linked.
+function getViewer(req) {
+  const deviceId = cleanDeviceId(
+    req.get("x-device-id") || req.body?.deviceId || req.query?.deviceId
+  );
+
+  const rawUserId = String(req.user?.id || req.user?._id || "");
+  const userId = mongoose.isValidObjectId(rawUserId) ? rawUserId : "";
+
+  return { deviceId, userId };
+}
+
+// Keep the device record linked to the logged-in account, so the admin can
+// see the user, platform, phone model and app version next to each view/click.
+// Never blocks or breaks the request.
+async function linkDevice(req, { deviceId, userId }) {
+  if (!deviceId || !userId) return;
+
+  const platform = String(req.get("x-platform") || "").slice(0, 20);
+  const appVersion = String(req.get("x-app-version") || "").slice(0, 30);
+  const deviceModel = String(req.get("x-device-model") || "").slice(0, 60);
+
+  const save = () =>
+    Device.findOneAndUpdate(
+      { deviceId },
+      {
+        $set: {
+          userId,
+          updatedAt: new Date(),
+          ...(platform ? { platform } : {}),
+          ...(appVersion ? { appVersion } : {}),
+          ...(deviceModel ? { deviceModel } : {}),
+        },
+        $setOnInsert: { deviceId },
+      },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+    );
+
+  try {
+    await save();
+  } catch (error) {
+    // two requests created the same new device at once; it exists now
+    if (error?.code === 11000) {
+      await save().catch(() => {});
+      return;
+    }
+    console.error("Ad link device failed:", error.message);
+  }
+}
+
+// One AdView record per (ad, device). Safe to call many times.
+async function saveViews(adIds, { deviceId, userId }) {
+  if (!adIds.length || !deviceId) return;
+
+  return AdView.bulkWrite(
+    adIds.map((adId) => ({
+      updateOne: {
+        filter: { adId, deviceId },
+        update: {
+          $setOnInsert: { viewedAt: new Date() },
+          ...(userId ? { $set: { userId } } : {}),
+        },
+        upsert: true,
+      },
+    })),
+    { ordered: false }
+  );
+}
+
+/* -------------------------------------------------------
+   APP: LIST ACTIVE ADS (also records a view for this device)
+------------------------------------------------------- */
+
+export async function getActiveAds(req, res) {
   try {
     const now = new Date();
 
@@ -62,6 +138,21 @@ export async function getActiveAds(_req, res) {
       .select("title description tag image link")
       .lean();
 
+    // Same idea as notifications: loading the list records a view for this
+    // device. A failure here must never stop the ads from loading.
+    const viewer = getViewer(req);
+
+    if (viewer.deviceId && ads.length) {
+      await linkDevice(req, viewer);
+
+      await saveViews(
+        ads.map((ad) => ad._id),
+        viewer
+      ).catch((error) => {
+        console.error("Save ad views failed:", error.message);
+      });
+    }
+
     return res.json({ success: true, data: ads });
   } catch (error) {
     console.error("Get active ads error:", error);
@@ -76,23 +167,28 @@ export async function getActiveAds(_req, res) {
 async function track(req, res, event) {
   try {
     const { id } = req.params;
-    const deviceId = cleanDeviceId(req.get("x-device-id") || req.body?.deviceId);
-    const userId = String(req.user?.id || "");
+    const viewer = getViewer(req);
+    const { deviceId, userId } = viewer;
 
     if (!mongoose.isValidObjectId(id) || !deviceId) {
-      return res.status(400).json({ success: false, message: "Invalid request." });
+      return res.status(400).json({
+        success: false,
+        message: "Valid ad id and device id are required.",
+      });
     }
 
     if (!(await Ad.exists({ _id: id }))) {
       return res.status(404).json({ success: false, message: "Ad not found." });
     }
 
+    await linkDevice(req, viewer);
+
     const now = new Date();
     const filter = { adId: id, deviceId };
 
     const buildUpdate = (isInsert) => ({
       ...(isInsert ? { $setOnInsert: { viewedAt: now } } : {}),
-      ...(mongoose.isValidObjectId(userId) ? { $set: { userId } } : {}),
+      ...(userId ? { $set: { userId } } : {}),
       ...(event === "click" ? { $inc: { clickCount: 1 } } : {}),
     });
 
@@ -269,7 +365,7 @@ export async function deleteAd(req, res) {
 }
 
 /* -------------------------------------------------------
-   ADMIN: WHO VIEWED / CLICKED
+   ADMIN: WHO VIEWED / CLICKED (user + device details)
 ------------------------------------------------------- */
 
 export async function getAdInteractions(req, res) {
@@ -290,9 +386,12 @@ export async function getAdInteractions(req, res) {
     ]);
 
     const deviceIds = [...new Set(rows.map((r) => r.deviceId).filter(Boolean))];
+
     const userIds = [
       ...new Set(
-        rows.map((r) => String(r.userId || "")).filter((v) => mongoose.isValidObjectId(v))
+        rows
+          .map((r) => (r.userId ? String(r.userId) : ""))
+          .filter((v) => mongoose.isValidObjectId(v))
       ),
     ];
 
@@ -304,7 +403,7 @@ export async function getAdInteractions(req, res) {
         : [],
       deviceIds.length
         ? Device.find({ deviceId: { $in: deviceIds } })
-            .select("deviceId platform appVersion deviceModel")
+            .select("deviceId userId platform appVersion deviceModel")
             .lean()
         : [],
     ]);
@@ -318,12 +417,15 @@ export async function getAdInteractions(req, res) {
       clicks,
       ad: { _id: ad._id, title: ad.title, image: ad.image, link: ad.link || null },
       interactions: rows.map((row) => {
-        const user = userById.get(String(row.userId || ""));
         const device = deviceById.get(row.deviceId);
+
+        // the view's own user, or the account the device is linked to now
+        const owner = String(row.userId || device?.userId || "");
+        const user = userById.get(owner);
 
         return {
           deviceId: row.deviceId,
-          userId: row.userId || null,
+          userId: owner || null,
           name: displayName(user),
           email: user?.email || null,
           phone: user?.phone || null,
